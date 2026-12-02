@@ -1,13 +1,30 @@
 #' `scfmRegime`: `calcZonalRegimePars`
 #'
-#' @param polygonID TODO
-#' @param firePolys TODO
-#' @param firePoints TODO
-#' @param epochLength TODO
-#' @param maxSizeFactor TODO
-#' @param fireSizeColumnName TODO
-#' @param targetBurnRate TODO
-#' @param targetMaxFireSize TODO
+#' Estimates the fire regime parameters of one fire regime polygon from historical fire points.
+#'
+#' @param polygonID character. `PolyID` of the polygon to estimate.
+#' @param firePolys fire regime polygons (`sf` or `data.frame`) with columns `PolyID`, `cellSize`
+#'   (ha), and `burnyArea` (burnable area, ha).
+#' @param firePoints fire points (`sf` or `data.frame`) with a `PolyID` column and a fire size column.
+#' @param epochLength numeric. Number of years covered by `firePoints`.
+#' @param maxSizeFactor numeric. Factor applied to the largest observed fire to give the maximum
+#'   fire size when the Hannon-Dahiya estimate fails.
+#' @param fireSizeColumnName character. Name of the fire size column (ha) in `firePoints`.
+#' @param targetBurnRate named numeric, by `PolyID`. Burn rate (proportion of `burnyArea` burned
+#'   per year) to use instead of the empirical one. `NA` for none.
+#'   Partitioned with [ratioPartition2()]; targets below the empirical burn rate are ignored,
+#'   with a warning. Takes priority over `fireMultiplier`.
+#' @param targetMaxFireSize named numeric, by `PolyID`. Maximum fire size (ha) to use instead of
+#'   the estimated one. `NA` for none. Takes priority over `scaleMaxFireSize`.
+#' @param fireMultiplier numeric. Factor by which to change the empirical burn rate
+#'   (e.g. 2 doubles it); 0 means no fire. Partitioned among ignition rate, escape probability, and
+#'   mean fire size by [partitionBurnRateMultiplier()]. The default (1) changes nothing.
+#' @param fireMultiplierMethod character. `method` passed to [partitionBurnRateMultiplier()].
+#' @param fireMultiplierWeights named numeric. `weights` passed to [partitionBurnRateMultiplier()].
+#' @param scaleMaxFireSize logical. If `TRUE`, the maximum fire size (`xMax`, `emfs_ha`) is scaled
+#'   by the same factor as mean fire size when `fireMultiplier` is applied.
+#'
+#' @seealso [partitionBurnRateMultiplier()]
 #'
 #' @returns list containing the following elements and their values:
 #'  `ignitionRate` (ignition rate),
@@ -21,7 +38,11 @@
 #' @export
 calcZonalRegimePars <- function(polygonID, firePolys, firePoints, epochLength, maxSizeFactor,
                                 fireSizeColumnName, targetBurnRate = NULL,
-                                targetMaxFireSize = NULL) {
+                                targetMaxFireSize = NULL, fireMultiplier = 1,
+                                fireMultiplierMethod = "weighted",
+                                fireMultiplierWeights = c(ignition = 1 / 3, escape = 1 / 3,
+                                                          size = 1 / 3),
+                                scaleMaxFireSize = FALSE) {
   firePoly <- firePolys[firePolys$PolyID == polygonID, ]
   landAttr <- as.data.table(firePoly)
   landAttr <- unique(landAttr[, .SD, .SDcol = setdiff(colnames(firePoly), "geometry")])
@@ -43,6 +64,9 @@ calcZonalRegimePars <- function(polygonID, firePolys, firePoints, epochLength, m
   ## check for user supplied defaults
   targetBurnRate <- targetBurnRate[polygonID]
   targetMaxFireSize <- targetMaxFireSize[polygonID]
+  ## NULL (none supplied) is treated as NA
+  if (is.null(targetBurnRate)) targetBurnRate <- NA
+  if (is.null(targetMaxFireSize)) targetMaxFireSize <- NA
 
   if (nFires > 0) {
     ## calculate escaped fires; careful to subtract cellSize where appropriate
@@ -98,11 +122,11 @@ calcZonalRegimePars <- function(polygonID, firePolys, firePoints, epochLength, m
 
   empiricalBurnRate <- sum(polyPoints[[fireSizeColumnName]]) / (epochLength * landAttr$burnyArea)
 
-  if (is.na(targetBurnRate) || is.null(targetBurnRate)) {
+  if (is.na(targetBurnRate)) {
     ratio <- 1
   }
 
-  if (!is.na(targetBurnRate) || is.null(targetBurnRate)) {
+  if (!is.na(targetBurnRate)) {
     ratio <- targetBurnRate / empiricalBurnRate
     if (ratio >= 1) {
       newFireValues <- ratioPartition2(
@@ -121,8 +145,37 @@ calcZonalRegimePars <- function(polygonID, firePolys, firePoints, epochLength, m
     }
   }
 
+  if (!isTRUE(fireMultiplier == 1)) {
+    if (!is.na(targetBurnRate)) {
+      if (ratio >= 1) {
+        message("fireMultiplier is ignored in polygon ", polygonID,
+                " because targetBurnRate is set.")
+      } else {
+        message("Neither targetBurnRate nor fireMultiplier is applied in polygon ", polygonID,
+                ": targetBurnRate is below the empirical burn rate, and it takes priority over ",
+                "fireMultiplier.")
+      }
+    } else {
+      newFireValues <- partitionBurnRateMultiplier(
+        multiplier = fireMultiplier,
+        ignitionRate = ignitionRate,
+        pEscape = pEscape,
+        meanFireSize = xBar,
+        method = fireMultiplierMethod,
+        weights = fireMultiplierWeights
+      )
+      ignitionRate <- newFireValues$ignitionRate
+      pEscape <- newFireValues$pEscape
+      xBar <- newFireValues$meanFireSize
+      if (isTRUE(scaleMaxFireSize)) {
+        emfs_ha <- emfs_ha * newFireValues$sizeFactor
+        xMax <- xMax * newFireValues$sizeFactor
+      }
+    }
+  }
+
   ## override maximum fire size if user supplied
-  if (!is.na(targetMaxFireSize) || is.null(targetMaxFireSize)) {
+  if (!is.na(targetMaxFireSize)) {
     emfs_ha <- targetMaxFireSize
     xMax <- targetMaxFireSize
     ## TODO: add check that max is larger than mean, else stop
